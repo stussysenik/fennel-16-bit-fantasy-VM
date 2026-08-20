@@ -1,0 +1,3 @@
+# Binary Cartridge Format
+
+Cartridges use a custom binary format (`.fennelcart`) rather than text or PNG-based formats (like PICO-8's `.p8`). The format is: 64-byte header (magic, version, sizes, checksum) followed by palette data, sprite data, audio samples, map data, and finally Fennel source + compiled Lua bytecode. Max size is 2MB. Binary format was chosen because: (1) smaller than text for web delivery, (2) allows compiled-only distribution for IP protection, (3) faster to parse than text formats. The tradeoff: not human-readable without tools. We provide `fennel-vm inspect` for debugging.

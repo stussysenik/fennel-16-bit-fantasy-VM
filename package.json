@@ -1,0 +1,38 @@
+{
+  "name": "fennel-fantasy-vm",
+  "version": "0.1.0",
+  "description": "A 16-bit SNES fantasy console ecosystem powered by Fennel. Build, publish, and distribute playable experiences.",
+  "type": "module",
+  "bin": {
+    "fennel-vm": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "dev": "bun run src/api/server.ts",
+    "serve": "bun run src/api/server.ts",
+    "compile": "bun run src/cli/index.ts compile",
+    "new": "bun run src/cli/index.ts new",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "bun build src/cli/index.ts --target=bun --outfile=dist/fennel-vm"
+  },
+  "keywords": [
+    "snes",
+    "fantasy-console",
+    "fennel",
+    "lua",
+    "retro",
+    "game-development",
+    "playable-ads",
+    "vm",
+    "emulator"
+  ],
+  "license": "MIT",
+  "engines": {
+    "bun": ">=1.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "bun-types": "latest"
+  }
+}

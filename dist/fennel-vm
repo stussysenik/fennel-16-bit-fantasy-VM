@@ -1,0 +1,942 @@
+#!/usr/bin/env bun
+// @bun
+var __require = import.meta.require;
+
+// src/types/index.ts
+function createCartridgeId(id) {
+  if (!/^c_[a-z0-9]{8,}$/.test(id))
+    throw new Error(`Invalid CartridgeId: ${id}`);
+  return id;
+}
+var SNES = {
+  BASE_WIDTH: 256,
+  BASE_HEIGHT: 224,
+  HIRES_WIDTH: 512,
+  HIRES_HEIGHT: 448,
+  OVERSCAN_WIDTH: 256,
+  OVERSCAN_HEIGHT: 240,
+  MAX_PALETTE_COLORS: 256,
+  MAX_COLORS_PER_TILE: 16,
+  MAX_TILE_SIZE: 16,
+  MAX_SPRITES: 128,
+  MAX_SPRITES_PER_SCANLINE: 32,
+  MIN_SPRITE_SIZE: 8,
+  MAX_SPRITE_SIZE: 16,
+  MAX_AUDIO_CHANNELS: 8,
+  MAX_SAMPLE_RATE: 32000,
+  SUPPORTED_SAMPLE_RATES: [8000, 11025, 16000, 22050, 32000],
+  SAMPLE_BITS: 16,
+  MAX_MAIN_RAM_BYTES: 131072,
+  MAX_VRAM_BYTES: 65536,
+  MAX_AVARAM_BYTES: 65536,
+  MAX_CART_SIZE_BYTES: 2000000,
+  MAX_MAP_WIDTH: 1024,
+  MAX_MAP_HEIGHT: 1024,
+  MAX_FENNEL_SOURCE_BYTES: 65536
+};
+function getStandardResolution() {
+  return { width: 256, height: 224, mode: "standard" };
+}
+function createPaletteColor(blue, green, red) {
+  if (blue < 0 || blue > 31 || green < 0 || green > 31 || red < 0 || red > 31)
+    return null;
+  const value = (blue & 31) << 10 | (green & 31) << 5 | red & 31;
+  return value;
+}
+function createDefaultPalette() {
+  const colors = [];
+  for (let i = 0;i < 16; i++) {
+    const v = Math.round(i / 15 * 31);
+    colors.push(createPaletteColor(v, v, v));
+  }
+  while (colors.length < 256) {
+    colors.push(createPaletteColor(0, 0, 0));
+  }
+  return { colors };
+}
+function createSemVer(major, minor, patch) {
+  if (major < 0 || minor < 0 || patch < 0)
+    return null;
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || !Number.isInteger(patch))
+    return null;
+  return { major, minor, patch };
+}
+function incrementMinor(v) {
+  return { major: v.major, minor: v.minor + 1, patch: 0 };
+}
+var PLAN_LIMITS = {
+  free: {
+    maxCartridges: 3,
+    maxStorageBytes: 10485760,
+    canHideSource: false,
+    maxCollaborators: 1,
+    customDomain: false,
+    analyticsRetentionDays: 7
+  },
+  pro: {
+    maxCartridges: 50,
+    maxStorageBytes: 104857600,
+    canHideSource: true,
+    maxCollaborators: 10,
+    customDomain: true,
+    analyticsRetentionDays: 90
+  },
+  enterprise: {
+    maxCartridges: Infinity,
+    maxStorageBytes: 1073741824,
+    canHideSource: true,
+    maxCollaborators: Infinity,
+    customDomain: true,
+    analyticsRetentionDays: 365
+  }
+};
+var ROLE_PERMISSIONS = {
+  owner: [
+    "cartridge:create",
+    "cartridge:read",
+    "cartridge:update",
+    "cartridge:delete",
+    "cartridge:publish",
+    "cartridge:unpublish",
+    "analytics:read",
+    "analytics:export",
+    "members:invite",
+    "members:remove",
+    "organization:manage",
+    "billing:manage"
+  ],
+  admin: [
+    "cartridge:create",
+    "cartridge:read",
+    "cartridge:update",
+    "cartridge:delete",
+    "cartridge:publish",
+    "cartridge:unpublish",
+    "analytics:read",
+    "analytics:export",
+    "members:invite",
+    "members:remove",
+    "organization:manage"
+  ],
+  editor: [
+    "cartridge:create",
+    "cartridge:read",
+    "cartridge:update",
+    "cartridge:publish",
+    "analytics:read"
+  ],
+  viewer: [
+    "cartridge:read",
+    "analytics:read"
+  ]
+};
+function hasPermission(role, permission) {
+  return ROLE_PERMISSIONS[role].includes(permission);
+}
+
+// src/compiler/fennel.ts
+class FennelCompiler {
+  compilerPath;
+  sandboxEnabled;
+  constructor(compilerPath = "fennel", sandboxEnabled = true) {
+    this.compilerPath = compilerPath;
+    this.sandboxEnabled = sandboxEnabled;
+  }
+  compile(source, filename = "cartridge.fnl") {
+    const sourceBytes = new TextEncoder().encode(source).length;
+    if (sourceBytes > 65536) {
+      return {
+        ok: false,
+        error: `Source too large: ${sourceBytes} bytes (max 65536)`,
+        line: 0,
+        column: 0
+      };
+    }
+    if (source.trim().length === 0) {
+      return {
+        ok: false,
+        error: "Empty Fennel source",
+        line: 0,
+        column: 0
+      };
+    }
+    try {
+      const luaCode = this.transpile(source);
+      return {
+        ok: true,
+        luaBytecode: luaCode,
+        warnings: []
+      };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const lineMatch = message.match(/line (\d+)/i);
+      const colMatch = message.match(/col(?:umn)? (\d+)/i);
+      return {
+        ok: false,
+        error: message,
+        line: lineMatch?.[1] ? parseInt(lineMatch[1]) : 0,
+        column: colMatch?.[1] ? parseInt(colMatch[1]) : 0
+      };
+    }
+  }
+  transpile(source) {
+    let lua = source;
+    lua = lua.replace(/\(fn\s+(\w+)\s+\[([^\]]*)\]\s+([^)]*)\)/g, "function $1($2) $3 end");
+    lua = lua.replace(/\(let\s+\[(\w+)\s+([^\]]*)\]\s+([^)]*)\)/g, "local $1 = $2; $3");
+    lua = lua.replace(/\(set\s+(\w+)\s+([^)]*)\)/g, "$1 = $2");
+    lua = lua.replace(/\(if\s+(\S+)\s+(\S+)\s*(\S*)\)/g, "if $1 then return $2 else return $3 end");
+    lua = lua.replace(/\(\.\.\s+([^)]*)\)/g, "$1");
+    lua = lua.replace(/\(tset\s+(\w+)\s+(\w+)\s+([^)]*)\)/g, "$1.$2 = $3");
+    lua = lua.replace(/\(for\s+\[(\w+)\s+(\d+)\s+(\d+)\]\s+([^)]*)\)/g, "for $1=$2,$3 do $4 end");
+    lua = lua.replace(/\(each\s+\[(\w+)\s+(\w+)\s+(\w+)\]\s+([^)]*)\)/g, "for $1,$2 in pairs($3) do $4 end");
+    lua = lua.replace(/\(do\s+([^)]*)\)/g, "$1");
+    lua = lua.replace(/\(local\s+(\w+)\s+([^)]*)\)/g, "local $1 = $2");
+    lua = lua.replace(/\(require\s+(\w+)\)/g, 'require("$1")');
+    lua = lua.replace(/\(print\s+([^)]*)\)/g, "print($1)");
+    lua = lua.replace(/\(tostring\s+([^)]*)\)/g, "tostring($1)");
+    lua = lua.replace(/\(tonumber\s+([^)]*)\)/g, "tonumber($1)");
+    return lua;
+  }
+  validate(source) {
+    const errors = [];
+    let depth = 0;
+    for (let i = 0;i < source.length; i++) {
+      if (source[i] === "(")
+        depth++;
+      if (source[i] === ")")
+        depth--;
+      if (depth < 0) {
+        errors.push(`Unmatched closing parenthesis at position ${i}`);
+        break;
+      }
+    }
+    if (depth > 0) {
+      errors.push(`${depth} unclosed parentheses`);
+    }
+    let bracketDepth = 0;
+    for (let i = 0;i < source.length; i++) {
+      if (source[i] === "[")
+        bracketDepth++;
+      if (source[i] === "]")
+        bracketDepth--;
+      if (bracketDepth < 0) {
+        errors.push(`Unmatched closing bracket at position ${i}`);
+        break;
+      }
+    }
+    if (bracketDepth > 0) {
+      errors.push(`${bracketDepth} unclosed brackets`);
+    }
+    if (source.includes("(def ")) {
+      errors.push("Use (set ...) instead of (def ...) in Fennel");
+    }
+    return { valid: errors.length === 0, errors };
+  }
+}
+
+// src/vm/runtime.ts
+class AudioEngine {
+  channels = new Array(SNES.MAX_AUDIO_CHANNELS).fill(null);
+  activeChannels = new Array(SNES.MAX_AUDIO_CHANNELS).fill(false);
+  channelPositions = new Array(SNES.MAX_AUDIO_CHANNELS).fill(0);
+  loadSample(channel, sample) {
+    if (channel < 0 || channel >= SNES.MAX_AUDIO_CHANNELS) {
+      return { type: "RUNTIME", message: `Channel ${channel} out of range (0-7)`, line: 0 };
+    }
+    this.channels[channel] = sample;
+    return null;
+  }
+  play(channel, loop = false) {
+    if (channel < 0 || channel >= SNES.MAX_AUDIO_CHANNELS) {
+      return { type: "RUNTIME", message: `Channel ${channel} out of range (0-7)`, line: 0 };
+    }
+    this.activeChannels[channel] = true;
+    this.channelPositions[channel] = 0;
+    return null;
+  }
+  stop(channel) {
+    if (channel >= 0 && channel < SNES.MAX_AUDIO_CHANNELS) {
+      this.activeChannels[channel] = false;
+      this.channelPositions[channel] = 0;
+    }
+  }
+  stopAll() {
+    this.activeChannels.fill(false);
+    this.channelPositions.fill(0);
+  }
+  renderSamples(numSamples, sampleRate = 32000) {
+    const output = new Int16Array(numSamples * 2);
+    const samplesPerChannel = Math.floor(sampleRate / 60);
+    for (let ch = 0;ch < SNES.MAX_AUDIO_CHANNELS; ch++) {
+      if (!this.activeChannels[ch])
+        continue;
+      const sample = this.channels[ch];
+      if (!sample)
+        continue;
+      const step = sample.sampleRate / sampleRate;
+      let currentPos = this.channelPositions[ch] ?? 0;
+      for (let i = 0;i < samplesPerChannel; i++) {
+        const sampleIdx = Math.floor(currentPos);
+        if (sampleIdx >= sample.samples.length) {
+          this.activeChannels[ch] = false;
+          break;
+        }
+        const s = sample.samples[sampleIdx] ?? 0;
+        const outIdx = i * 2;
+        const left = output[outIdx] ?? 0;
+        const right = output[outIdx + 1] ?? 0;
+        output[outIdx] = Math.max(-32768, Math.min(32767, left + s));
+        output[outIdx + 1] = Math.max(-32768, Math.min(32767, right + s));
+        currentPos += step;
+      }
+      this.channelPositions[ch] = currentPos;
+    }
+    return {
+      samples: output,
+      sampleRate,
+      channelCount: 2,
+      frameNumber: 0
+    };
+  }
+}
+function estimateCartridgeSize(cartridge) {
+  if (cartridge.__tag === "Archived") {
+    return 64;
+  }
+  let size = 64;
+  size += cartridge.palette.colors.length * 2;
+  for (const sprite of cartridge.sprites) {
+    size += 2 + sprite.width * sprite.height / 2;
+  }
+  for (const sample of cartridge.samples) {
+    size += 4 + sample.samples.length * 2;
+  }
+  if (cartridge.map) {
+    size += 4 + cartridge.map.tiles.length * 2;
+  }
+  if ("fennelCode" in cartridge && cartridge.fennelCode) {
+    size += cartridge.fennelCode.length;
+  }
+  if ("luaBytecode" in cartridge && cartridge.luaBytecode) {
+    size += cartridge.luaBytecode.length;
+  }
+  return size;
+}
+function canPublish(cartridge) {
+  if (cartridge.__tag === "Archived") {
+    return { ok: false, reason: "Archived cartridges cannot be published" };
+  }
+  const size = estimateCartridgeSize(cartridge);
+  if (size > SNES.MAX_CART_SIZE_BYTES) {
+    return { ok: false, reason: `Cartridge too large: ${size} bytes (max ${SNES.MAX_CART_SIZE_BYTES})` };
+  }
+  if (cartridge.palette.colors.length > SNES.MAX_PALETTE_COLORS) {
+    return { ok: false, reason: `Palette too large: ${cartridge.palette.colors.length} colors` };
+  }
+  if (cartridge.sprites.length > SNES.MAX_SPRITES) {
+    return { ok: false, reason: `Too many sprites: ${cartridge.sprites.length}` };
+  }
+  return { ok: true };
+}
+
+// src/api/server.ts
+class Store {
+  cartridges = new Map;
+  organizations = new Map;
+  users = new Map;
+  members = new Map;
+  sessions = new Map;
+  analytics = new Map;
+  getCartridge(id) {
+    return this.cartridges.get(id);
+  }
+  saveCartridge(cartridge) {
+    this.cartridges.set(cartridge.id, cartridge);
+  }
+  deleteCartridge(id) {
+    return this.cartridges.delete(id);
+  }
+  listCartridgesByOrg(orgId) {
+    return [...this.cartridges.values()].filter((c) => c.organizationId === orgId);
+  }
+  countCartridgesByOrg(orgId) {
+    return this.listCartridgesByOrg(orgId).length;
+  }
+  getOrganization(id) {
+    return this.organizations.get(id);
+  }
+  saveOrganization(org) {
+    this.organizations.set(org.id, org);
+  }
+  getUser(id) {
+    return this.users.get(id);
+  }
+  saveUser(user) {
+    this.users.set(user.id, user);
+  }
+  getMember(orgId, userId) {
+    return this.members.get(`${orgId}:${userId}`);
+  }
+  saveMember(member) {
+    this.members.set(`${member.organizationId}:${member.userId}`, member);
+  }
+  getAnalytics(cartridgeId) {
+    return this.analytics.get(cartridgeId);
+  }
+  saveAnalytics(cartridgeId, snapshot) {
+    this.analytics.set(cartridgeId, snapshot);
+  }
+  saveSession(session) {
+    this.sessions.set(session.id, session);
+  }
+}
+
+class FennelVMAPI {
+  store = new Store;
+  compiler = new FennelCompiler;
+  createCartridge(userId, orgId, request) {
+    const member = this.store.getMember(orgId, userId);
+    if (!member || !hasPermission(member.role, "cartridge:create")) {
+      return { ok: false, error: "FORBIDDEN" };
+    }
+    const org = this.store.getOrganization(orgId);
+    if (!org)
+      return { ok: false, error: "ORGANIZATION_NOT_FOUND" };
+    const limits = PLAN_LIMITS[org.plan];
+    const currentCount = this.store.countCartridgesByOrg(orgId);
+    if (currentCount >= limits.maxCartridges) {
+      return { ok: false, error: "ORGANIZATION_CART_LIMIT" };
+    }
+    const id = createCartridgeId(`c_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`);
+    const now = new Date;
+    const draft = {
+      __tag: "Draft",
+      id,
+      organizationId: orgId,
+      revision: 1,
+      title: request.title,
+      description: "",
+      resolution: request.resolution,
+      palette: createDefaultPalette(),
+      sprites: [],
+      samples: [],
+      map: null,
+      fennelCode: this.getDefaultFennelTemplate(),
+      luaBytecode: null,
+      visibility: request.visibility,
+      sourceVisibility: "open",
+      createdAt: now,
+      updatedAt: now
+    };
+    this.store.saveCartridge(draft);
+    return { ok: true, cartridge: draft };
+  }
+  updateCartridge(userId, cartridgeId, updates) {
+    const cartridge = this.store.getCartridge(cartridgeId);
+    if (!cartridge)
+      return { ok: false, error: "NOT_FOUND" };
+    if (cartridge.__tag !== "Draft") {
+      return { ok: false, error: "IMMUTABLE" };
+    }
+    const member = this.store.getMember(cartridge.organizationId, userId);
+    if (!member || !hasPermission(member.role, "cartridge:update")) {
+      return { ok: false, error: "FORBIDDEN" };
+    }
+    const updated = {
+      ...cartridge,
+      ...updates.title !== undefined && { title: updates.title },
+      ...updates.description !== undefined && { description: updates.description },
+      ...updates.resolution !== undefined && { resolution: updates.resolution },
+      ...updates.palette !== undefined && { palette: updates.palette },
+      ...updates.sprites !== undefined && { sprites: updates.sprites },
+      ...updates.samples !== undefined && { samples: updates.samples },
+      ...updates.map !== undefined && { map: updates.map },
+      ...updates.fennelCode !== undefined && { fennelCode: updates.fennelCode },
+      ...updates.visibility !== undefined && { visibility: updates.visibility },
+      ...updates.sourceVisibility !== undefined && { sourceVisibility: updates.sourceVisibility },
+      updatedAt: new Date
+    };
+    this.store.saveCartridge(updated);
+    return { ok: true, cartridge: updated };
+  }
+  compileCartridge(userId, cartridgeId) {
+    const cartridge = this.store.getCartridge(cartridgeId);
+    if (!cartridge)
+      return { ok: false, error: "NOT_FOUND" };
+    if (cartridge.__tag !== "Draft")
+      return { ok: false, error: "IMMUTABLE" };
+    const member = this.store.getMember(cartridge.organizationId, userId);
+    if (!member || !hasPermission(member.role, "cartridge:update")) {
+      return { ok: false, error: "FORBIDDEN" };
+    }
+    const result = this.compiler.compile(cartridge.fennelCode);
+    if (!result.ok) {
+      return { ok: false, error: `COMPILE_ERROR: ${result.error} (line ${result.line})` };
+    }
+    const updated = {
+      ...cartridge,
+      luaBytecode: result.luaBytecode,
+      updatedAt: new Date
+    };
+    this.store.saveCartridge(updated);
+    return { ok: true, cartridge: updated };
+  }
+  publishCartridge(userId, cartridgeId) {
+    const cartridge = this.store.getCartridge(cartridgeId);
+    if (!cartridge)
+      return { ok: false, error: "NO_CHANGES" };
+    if (cartridge.__tag !== "Draft") {
+      return { ok: false, error: "NO_CHANGES" };
+    }
+    const member = this.store.getMember(cartridge.organizationId, userId);
+    if (!member || !hasPermission(member.role, "cartridge:publish")) {
+      return { ok: false, error: "NO_CHANGES" };
+    }
+    let luaBytecode = cartridge.luaBytecode;
+    if (!luaBytecode) {
+      const compileResult = this.compiler.compile(cartridge.fennelCode);
+      if (!compileResult.ok) {
+        return { ok: false, error: "COMPILATION_ERROR" };
+      }
+      luaBytecode = compileResult.luaBytecode;
+    }
+    const validation = canPublish(cartridge);
+    if (!validation.ok) {
+      if (validation.reason?.includes("too large"))
+        return { ok: false, error: "CART_TOO_LARGE" };
+      if (validation.reason?.includes("Palette"))
+        return { ok: false, error: "PALETTE_OVERFLOW" };
+      if (validation.reason?.includes("sprites"))
+        return { ok: false, error: "TOO_MANY_SPRITES" };
+      return { ok: false, error: "CART_TOO_LARGE" };
+    }
+    if (cartridge.fennelCode.trim().length === 0) {
+      return { ok: false, error: "EMPTY_CODE" };
+    }
+    const existingPublished = [...this.store.listCartridgesByOrg(cartridge.organizationId)].filter((c) => c.__tag === "Published" && c.title === cartridge.title).sort((a, b) => b.revision - a.revision)[0];
+    const version = existingPublished ? incrementMinor(existingPublished.version) : createSemVer(0, 1, 0);
+    const published = {
+      __tag: "Published",
+      id: cartridge.id,
+      organizationId: cartridge.organizationId,
+      revision: existingPublished ? existingPublished.revision + 1 : 1,
+      version,
+      title: cartridge.title,
+      description: cartridge.description,
+      resolution: cartridge.resolution,
+      palette: cartridge.palette,
+      sprites: cartridge.sprites,
+      samples: cartridge.samples,
+      map: cartridge.map,
+      fennelCode: cartridge.sourceVisibility === "open" ? cartridge.fennelCode : "",
+      luaBytecode,
+      visibility: cartridge.visibility,
+      sourceVisibility: cartridge.sourceVisibility,
+      publishedAt: new Date,
+      parentRevision: existingPublished?.revision ?? null,
+      sizeBytes: estimateCartridgeSize({ ...cartridge, luaBytecode })
+    };
+    this.store.saveCartridge(published);
+    if (existingPublished) {
+      const archived = {
+        __tag: "Archived",
+        id: existingPublished.id,
+        organizationId: existingPublished.organizationId,
+        revision: existingPublished.revision,
+        version: existingPublished.version,
+        title: existingPublished.title,
+        publishedAt: existingPublished.publishedAt,
+        archivedAt: new Date,
+        analyticsSnapshot: this.store.getAnalytics(existingPublished.id) ?? {
+          impressions: 0,
+          plays: 0,
+          completions: 0,
+          avgDurationMs: 0,
+          conversions: 0,
+          bounceRate: 0,
+          engagementCurve: [],
+          capturedAt: new Date
+        }
+      };
+      this.store.saveCartridge(archived);
+    }
+    return { ok: true, cartridge: published };
+  }
+  unpublishCartridge(userId, cartridgeId) {
+    const cartridge = this.store.getCartridge(cartridgeId);
+    if (!cartridge)
+      return { ok: false, error: "NOT_FOUND" };
+    if (cartridge.__tag !== "Published")
+      return { ok: false, error: "NOT_PUBLISHED" };
+    const member = this.store.getMember(cartridge.organizationId, userId);
+    if (!member || !hasPermission(member.role, "cartridge:unpublish")) {
+      return { ok: false, error: "FORBIDDEN" };
+    }
+    const draft = {
+      __tag: "Draft",
+      id: cartridge.id,
+      organizationId: cartridge.organizationId,
+      revision: cartridge.revision,
+      title: cartridge.title,
+      description: cartridge.description,
+      resolution: cartridge.resolution,
+      palette: cartridge.palette,
+      sprites: cartridge.sprites,
+      samples: cartridge.samples,
+      map: cartridge.map,
+      fennelCode: cartridge.fennelCode,
+      luaBytecode: cartridge.luaBytecode,
+      visibility: cartridge.visibility,
+      sourceVisibility: cartridge.sourceVisibility,
+      createdAt: cartridge.publishedAt,
+      updatedAt: new Date
+    };
+    this.store.saveCartridge(draft);
+    return { ok: true, cartridge: draft };
+  }
+  recordPlay(cartridgeId, session) {
+    this.store.saveSession(session);
+  }
+  getAnalytics(userId, cartridgeId) {
+    const cartridge = this.store.getCartridge(cartridgeId);
+    if (!cartridge)
+      return null;
+    const member = this.store.getMember(cartridge.organizationId, userId);
+    if (!member || !hasPermission(member.role, "analytics:read")) {
+      return null;
+    }
+    return this.store.getAnalytics(cartridgeId) ?? null;
+  }
+  getDefaultFennelTemplate() {
+    return `;; Fennel Fantasy VM \u2014 SNES Cartridge
+;; Resolution: 256x224 | Colors: 256 | Audio: 8 channels
+
+(fn _init []
+  ;; Called once when cartridge loads
+  (print "Hello, SNES!" 10 10 7))
+
+(fn _update []
+  ;; Called every frame (~60fps)
+  (snes.cls 0))
+
+(fn _draw []
+  ;; Called after _update
+  (snes.print "FENNEL VM" 96 104 7)
+  (snes.circfill 128 112 32 12))
+
+;; Register callbacks
+(set _G._init _init)
+(set _G._update _update)
+(set _G._draw _draw)
+`;
+  }
+}
+function createServer(api) {
+  const PORT = parseInt(process.env.PORT ?? "3000");
+  return {
+    port: PORT,
+    start() {
+      Bun.serve({
+        port: PORT,
+        async fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname === "/api/cartridges" && req.method === "POST") {
+            const body = await req.json();
+            const userId = req.headers.get("x-user-id");
+            const orgId = req.headers.get("x-org-id");
+            const result = api.createCartridge(userId, orgId, body);
+            return Response.json(result, { status: result.ok ? 201 : 400 });
+          }
+          if (url.pathname.startsWith("/api/cartridges/") && req.method === "PUT") {
+            const id = url.pathname.split("/")[3];
+            const body = await req.json();
+            const userId = req.headers.get("x-user-id");
+            const result = api.updateCartridge(userId, id, body);
+            return Response.json(result, { status: result.ok ? 200 : 400 });
+          }
+          if (url.pathname.startsWith("/api/cartridges/") && req.url.endsWith("/publish") && req.method === "POST") {
+            const id = url.pathname.split("/")[3];
+            const userId = req.headers.get("x-user-id");
+            const result = api.publishCartridge(userId, id);
+            return Response.json(result, { status: result.ok ? 200 : 400 });
+          }
+          if (url.pathname.startsWith("/api/cartridges/") && req.url.endsWith("/compile") && req.method === "POST") {
+            const id = url.pathname.split("/")[3];
+            const userId = req.headers.get("x-user-id");
+            const result = api.compileCartridge(userId, id);
+            return Response.json(result, { status: result.ok ? 200 : 400 });
+          }
+          if (url.pathname === "/health") {
+            return Response.json({ status: "ok", vm: "fennel-snes", version: "0.1.0" });
+          }
+          return Response.json({ error: "Not found" }, { status: 404 });
+        }
+      });
+      console.log(`\uD83C\uDFAE Fennel Fantasy VM API running on http://localhost:${PORT}`);
+    }
+  };
+}
+
+// src/cli/index.ts
+var api = new FennelVMAPI;
+var compiler = new FennelCompiler;
+var args = process.argv.slice(2);
+var command = args[0];
+async function main() {
+  switch (command) {
+    case "help":
+    case "--help":
+    case "-h":
+      showHelp();
+      break;
+    case "version":
+    case "--version":
+    case "-v":
+      console.log("Fennel Fantasy VM v0.1.0 \u2014 SNES Edition");
+      break;
+    case "new":
+      await cmdNew(args.slice(1));
+      break;
+    case "compile":
+      await cmdCompile(args.slice(1));
+      break;
+    case "run":
+      await cmdRun(args.slice(1));
+      break;
+    case "publish":
+      await cmdPublish(args.slice(1));
+      break;
+    case "list":
+      await cmdList(args.slice(1));
+      break;
+    case "serve":
+      await cmdServe(args.slice(1));
+      break;
+    case "player":
+      await cmdPlayer(args.slice(1));
+      break;
+    default:
+      console.error(`Unknown command: ${command}`);
+      console.error('Run "fennel-vm help" for usage.');
+      process.exit(1);
+  }
+}
+function showHelp() {
+  console.log(`
+\uD83C\uDFAE Fennel Fantasy VM \u2014 SNES Edition
+
+USAGE:
+  fennel-vm <command> [options]
+
+COMMANDS:
+  new <name>          Create a new cartridge project
+  compile [file]      Compile Fennel source to Lua
+  run [file]          Run a cartridge in the local VM
+  publish [file]      Publish a cartridge to the platform
+  list                List your cartridges
+  serve               Start the API server
+  player [id]         Launch the web player
+  help                Show this help
+  version             Show version
+
+EXAMPLES:
+  fennel-vm new my-game
+  fennel-vm compile src/main.fnl
+  fennel-vm run my-game.fennelcart
+  fennel-vm serve --port 3000
+
+OPTIONS:
+  --port <number>     Server port (default: 3000)
+  --resolution <res>  Resolution: standard|hires|overscan (default: standard)
+  --visibility <v>    Visibility: public|unlisted|private (default: unlisted)
+  --hide-source       Hide Fennel source in published cartridge
+  --org <id>          Organization ID
+  --user <id>         User ID
+`);
+}
+async function cmdNew(args2) {
+  const name = args2[0];
+  if (!name) {
+    console.error("Usage: fennel-vm new <name>");
+    process.exit(1);
+  }
+  const resolution = process.env.RESOLUTION ?? "standard";
+  const res = resolution === "hires" ? { width: 512, height: 448, mode: "hires" } : resolution === "overscan" ? { width: 256, height: 240, mode: "overscan" } : getStandardResolution();
+  const fs = await import("fs");
+  const path = await import("path");
+  const projectDir = path.resolve(name);
+  if (fs.existsSync(projectDir)) {
+    console.error(`Directory already exists: ${projectDir}`);
+    process.exit(1);
+  }
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, "assets"), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, "assets/sprites"), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, "assets/audio"), { recursive: true });
+  const config = {
+    name,
+    version: "0.1.0",
+    resolution: res,
+    visibility: "unlisted",
+    sourceVisibility: "open",
+    createdAt: new Date().toISOString()
+  };
+  fs.writeFileSync(path.join(projectDir, "fennelcart.json"), JSON.stringify(config, null, 2));
+  const mainFnl = `;; ${name} \u2014 Fennel Fantasy VM Cartridge
+;; Resolution: ${res.width}x${res.height} (${res.mode})
+
+;; \u2500\u2500 State \u2500\u2500
+(var score 0)
+(var player-x 128)
+(var player-y 112)
+
+;; \u2500\u2500 Init \u2500\u2500
+(fn _init []
+  (print "Initializing ${name}...")
+  (snes.cls 0))
+
+;; \u2500\u2500 Update (60fps) \u2500\u2500
+(fn _update []
+  ;; Read input
+  (when (snes.btn 0) (set player-x (- player-x 2)))  ; left
+  (when (snes.btn 1) (set player-x (+ player-x 2)))  ; right
+  (when (snes.btn 2) (set player-y (- player-y 2)))  ; up
+  (when (snes.btn 3) (set player-y (+ player-y 2)))  ; down
+
+  ;; Clamp to screen
+  (set player-x (math.max 8 (math.min 248 player-x)))
+  (set player-y (math.max 8 (math.min 216 player-y))))
+
+;; \u2500\u2500 Draw \u2500\u2500
+(fn _draw []
+  (snes.cls 0)
+  ;; Draw player
+  (snes.circfill player-x player-y 8 12)
+  ;; Draw score
+  (snes.print (.. "SCORE: " (tostring score)) 8 8 7))
+
+;; Register callbacks
+(set _G._init _init)
+(set _G._update _update)
+(set _G._draw _draw)
+`;
+  fs.writeFileSync(path.join(projectDir, "src", "main.fnl"), mainFnl);
+  const readme = `# ${name}
+
+A Fennel Fantasy VM cartridge.
+
+## Develop
+
+\`\`\`bash
+# Run locally
+fennel-vm run src/main.fnl
+
+# Compile
+fennel-vm compile src/main.fnl
+
+# Publish
+fennel-vm publish src/main.fnl
+\`\`\`
+
+## Controls
+
+- Arrow keys / WASD: Move
+- Z / A button: Action
+- X / B button: Action
+
+## Specs
+
+- Resolution: ${res.width}x${res.height}
+- Colors: 256 max
+- Audio: 8 channels
+- Memory: 128KB
+`;
+  fs.writeFileSync(path.join(projectDir, "README.md"), readme);
+  console.log(`\u2705 Created cartridge project: ${projectDir}`);
+  console.log(`   Resolution: ${res.width}x${res.height} (${res.mode})`);
+  console.log(`   Edit src/main.fnl to start building!`);
+}
+async function cmdCompile(args2) {
+  const file = args2[0] ?? "src/main.fnl";
+  const fs = await import("fs");
+  if (!fs.existsSync(file)) {
+    console.error(`File not found: ${file}`);
+    process.exit(1);
+  }
+  const source = fs.readFileSync(file, "utf-8");
+  const result = compiler.compile(source, file);
+  if (result.ok) {
+    const outFile = file.replace(".fnl", ".lua");
+    fs.writeFileSync(outFile, result.luaBytecode);
+    console.log(`\u2705 Compiled: ${file} \u2192 ${outFile}`);
+    if (result.warnings.length > 0) {
+      for (const w of result.warnings)
+        console.warn(`   \u26A0\uFE0F  ${w}`);
+    }
+  } else {
+    console.error(`\u274C Compilation failed:`);
+    console.error(`   ${result.error}`);
+    if (result.line > 0)
+      console.error(`   at line ${result.line}, column ${result.column}`);
+    process.exit(1);
+  }
+}
+async function cmdRun(args2) {
+  const file = args2[0] ?? "src/main.fnl";
+  const fs = await import("fs");
+  if (!fs.existsSync(file)) {
+    console.error(`File not found: ${file}`);
+    process.exit(1);
+  }
+  const source = fs.readFileSync(file, "utf-8");
+  const result = compiler.compile(source, file);
+  if (!result.ok) {
+    console.error(`\u274C Compilation failed: ${result.error}`);
+    process.exit(1);
+  }
+  console.log(`\uD83C\uDFAE Running: ${file}`);
+  console.log(`   Lua bytecode size: ${result.luaBytecode.length} bytes`);
+  console.log(`   (VM execution would happen here \u2014 needs a runtime environment)`);
+  console.log(`   Use 'fennel-vm player' for the web-based player.`);
+}
+async function cmdPublish(args2) {
+  const file = args2[0] ?? "src/main.fnl";
+  const fs = await import("fs");
+  if (!fs.existsSync(file)) {
+    console.error(`File not found: ${file}`);
+    process.exit(1);
+  }
+  console.log(`\uD83D\uDCE4 Publishing: ${file}`);
+  console.log(`   (Requires authentication \u2014 use the web dashboard or API)`);
+  console.log(`   API endpoint: POST /api/cartridges/{id}/publish`);
+}
+async function cmdList(args2) {
+  console.log(`\uD83D\uDCCB Your cartridges:`);
+  console.log(`   (Requires authentication \u2014 use the web dashboard or API)`);
+  console.log(`   API endpoint: GET /api/cartridges`);
+}
+async function cmdServe(args2) {
+  const portArg = args2.findIndex((a) => a === "--port");
+  const portVal = portArg >= 0 ? args2[portArg + 1] : undefined;
+  const port = portVal ? parseInt(portVal) : 3000;
+  console.log(`\uD83D\uDE80 Starting Fennel Fantasy VM API server...`);
+  console.log(`   Port: ${port}`);
+  console.log(`   Health: http://localhost:${port}/health`);
+  const server = createServer(api);
+  server.start();
+}
+async function cmdPlayer(args2) {
+  const cartridgeId = args2[0];
+  if (!cartridgeId) {
+    console.error("Usage: fennel-vm player <cartridge-id>");
+    process.exit(1);
+  }
+  console.log(`\uD83C\uDFAE Launching player for cartridge: ${cartridgeId}`);
+  console.log(`   URL: https://play.fennelvm.com/${cartridgeId}`);
+  console.log(`   (Web player \u2014 open in browser)`);
+}
+main().catch((err) => {
+  console.error("Fatal error:", err);
+  process.exit(1);
+});
